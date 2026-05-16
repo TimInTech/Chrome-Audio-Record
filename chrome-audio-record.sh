@@ -1,27 +1,29 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-APP_NAME="chrome-audio-record"
-DEFAULT_OUTPUT_DIR="${HOME}/Music/chrome-recordings"
+APP_NAME="browser-audio-record"
+DEFAULT_OUTPUT_DIR="${HOME}/Music/browser-recordings"
 DEFAULT_BITRATE="192k"
+DEFAULT_BROWSER_MATCH='(chrome|chromium|firefox|brave|edge|msedge|vivaldi|opera|librewolf|floorp)'
 STATE_ROOT="${XDG_RUNTIME_DIR:-/tmp}/${APP_NAME}"
 LOCK_DIR="${STATE_ROOT}/lock"
 
 usage() {
   cat <<'EOF'
 Usage:
-  chrome-audio-record.sh start [URL] [--output FILE] [--bitrate RATE]
-  chrome-audio-record.sh stop
-  chrome-audio-record.sh status
+  browser-audio-record start [--output FILE] [--bitrate RATE] [--match REGEX]
+  browser-audio-record stop
+  browser-audio-record status
 
 Examples:
-  chrome-audio-record.sh start https://www.youtube.com
-  chrome-audio-record.sh start --output ~/Music/chrome.mp3
-  chrome-audio-record.sh stop
+  browser-audio-record start
+  browser-audio-record start --output ~/Music/browser.mp3
+  browser-audio-record start --match 'firefox|chrome|brave'
+  browser-audio-record stop
 
-The script starts a separate Chrome profile, routes only that Chrome
-instance to a virtual PulseAudio/PipeWire sink, records it with ffmpeg,
-and loops the audio back to your default speakers/headphones.
+Start your normal browser first, then start playback, then run this tool.
+It records matching browser audio streams and keeps the sound audible through
+your default speakers/headphones.
 EOF
 }
 
@@ -62,41 +64,6 @@ pid_is_running() {
   [[ -n "$pid" ]] && kill -0 "$pid" >/dev/null 2>&1
 }
 
-chrome_profile_pids() {
-  local profile_dir="$1"
-  [[ -n "$profile_dir" ]] || return 0
-  pgrep -f -- "--user-data-dir=${profile_dir}" 2>/dev/null || true
-}
-
-kill_chrome_profile() {
-  local profile_dir="$1"
-  local pid
-  [[ -n "$profile_dir" ]] || return 0
-
-  while IFS= read -r pid; do
-    [[ -n "$pid" ]] || continue
-    kill -TERM "$pid" >/dev/null 2>&1 || true
-  done < <(chrome_profile_pids "$profile_dir")
-
-  sleep 1
-
-  while IFS= read -r pid; do
-    [[ -n "$pid" ]] || continue
-    kill -KILL "$pid" >/dev/null 2>&1 || true
-  done < <(chrome_profile_pids "$profile_dir")
-}
-
-find_chrome() {
-  local candidate
-  for candidate in google-chrome google-chrome-stable chromium chromium-browser; do
-    if command -v "$candidate" >/dev/null 2>&1; then
-      command -v "$candidate"
-      return 0
-    fi
-  done
-  return 1
-}
-
 is_running() {
   local ffmpeg_pid
   ffmpeg_pid="$(read_state ffmpeg.pid 2>/dev/null || true)"
@@ -115,25 +82,135 @@ expand_path() {
 default_output_file() {
   local timestamp
   timestamp="$(date +%Y%m%d-%H%M%S)"
-  printf '%s/chrome-audio-%s.mp3\n' "$DEFAULT_OUTPUT_DIR" "$timestamp"
+  printf '%s/browser-audio-%s.mp3\n' "$DEFAULT_OUTPUT_DIR" "$timestamp"
+}
+
+sanitize() {
+  tr '[:upper:]' '[:lower:]'
+}
+
+sink_input_rows() {
+  pactl list sink-inputs | awk '
+    /^Sink Input #/ {
+      if (index != "") print index "\t" sink "\t" binary "\t" app
+      index=$3
+      sub(/^#/, "", index)
+      sink=""
+      binary=""
+      app=""
+      next
+    }
+    /^[[:space:]]*Sink:/ {
+      sink=$2
+      next
+    }
+    /application.process.binary =/ {
+      value=$0
+      sub(/^.*application.process.binary = "/, "", value)
+      sub(/"$/, "", value)
+      binary=value
+      next
+    }
+    /application.name =/ {
+      value=$0
+      sub(/^.*application.name = "/, "", value)
+      sub(/"$/, "", value)
+      app=value
+      next
+    }
+    END {
+      if (index != "") print index "\t" sink "\t" binary "\t" app
+    }
+  '
+}
+
+sink_index_by_name() {
+  local sink_name="$1"
+  pactl list short sinks | awk -v name="$sink_name" '$2 == name { print $1; exit }'
+}
+
+remember_original_sink() {
+  local input_id="$1"
+  local original_sink="$2"
+  local moved_file
+  moved_file="$(state_file moved-inputs.tsv)"
+  touch "$moved_file"
+
+  if ! awk -F '\t' -v id="$input_id" '$1 == id { found=1 } END { exit found ? 0 : 1 }' "$moved_file"; then
+    printf '%s\t%s\n' "$input_id" "$original_sink" >>"$moved_file"
+  fi
+}
+
+route_matching_inputs_once() {
+  local sink_name="$1"
+  local target_sink_id="$2"
+  local match_regex="$3"
+  local moved=0
+  local input_id input_sink binary app haystack
+
+  while IFS=$'\t' read -r input_id input_sink binary app; do
+    [[ -n "$input_id" ]] || continue
+    [[ "$input_sink" != "$target_sink_id" ]] || continue
+
+    haystack="$(printf '%s %s\n' "$binary" "$app" | sanitize)"
+    if [[ "$haystack" =~ $match_regex ]]; then
+      remember_original_sink "$input_id" "$input_sink"
+      if pactl move-sink-input "$input_id" "$sink_name" >/dev/null 2>&1; then
+        moved=$((moved + 1))
+      fi
+    fi
+  done < <(sink_input_rows)
+
+  return 0
+}
+
+router_loop() {
+  local sink_name="$1"
+  local target_sink_id="$2"
+  local match_regex="$3"
+
+  while true; do
+    route_matching_inputs_once "$sink_name" "$target_sink_id" "$match_regex" || true
+    sleep 1
+  done
+}
+
+restore_inputs() {
+  local moved_file input_id original_sink
+  moved_file="$(state_file moved-inputs.tsv)"
+  [[ -r "$moved_file" ]] || return 0
+
+  while IFS=$'\t' read -r input_id original_sink; do
+    [[ -n "$input_id" && -n "$original_sink" ]] || continue
+    pactl move-sink-input "$input_id" "$original_sink" >/dev/null 2>&1 || true
+  done <"$moved_file"
+}
+
+count_moved_inputs() {
+  local moved_file
+  moved_file="$(state_file moved-inputs.tsv)"
+  if [[ -r "$moved_file" ]]; then
+    wc -l <"$moved_file"
+  else
+    printf '0\n'
+  fi
 }
 
 cleanup_start_failure() {
-  local ffmpeg_pid chrome_pid null_module loopback_module profile_dir
+  local ffmpeg_pid router_pid null_module loopback_module
 
   ffmpeg_pid="$(read_state ffmpeg.pid 2>/dev/null || true)"
-  chrome_pid="$(read_state chrome.pid 2>/dev/null || true)"
+  router_pid="$(read_state router.pid 2>/dev/null || true)"
   loopback_module="$(read_state loopback.module 2>/dev/null || true)"
   null_module="$(read_state null.module 2>/dev/null || true)"
-  profile_dir="$(read_state chrome.profile 2>/dev/null || true)"
 
+  if pid_is_running "$router_pid"; then
+    kill -TERM "$router_pid" >/dev/null 2>&1 || true
+  fi
   if pid_is_running "$ffmpeg_pid"; then
     kill -INT "$ffmpeg_pid" >/dev/null 2>&1 || true
   fi
-  if pid_is_running "$chrome_pid"; then
-    kill -TERM "$chrome_pid" >/dev/null 2>&1 || true
-  fi
-  kill_chrome_profile "$profile_dir"
+  restore_inputs
   if [[ -n "$loopback_module" ]]; then
     pactl unload-module "$loopback_module" >/dev/null 2>&1 || true
   fi
@@ -160,11 +237,11 @@ wait_for_pid_exit() {
 }
 
 cmd_start() {
-  local url="about:blank"
   local output_file=""
   local bitrate="$DEFAULT_BITRATE"
-  local chrome_bin sink_name monitor_source profile_dir null_module loopback_module
-  local ffmpeg_pid chrome_pid
+  local match_regex="$DEFAULT_BROWSER_MATCH"
+  local sink_name target_sink_id monitor_source null_module loopback_module
+  local ffmpeg_pid router_pid initial_matches
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -178,6 +255,11 @@ cmd_start() {
         bitrate="$2"
         shift 2
         ;;
+      --match|-m)
+        [[ $# -ge 2 ]] || die "--match requires a regular expression"
+        match_regex="$(printf '%s\n' "$2" | sanitize)"
+        shift 2
+        ;;
       --help|-h)
         usage
         exit 0
@@ -186,15 +268,14 @@ cmd_start() {
         die "Unknown option: $1"
         ;;
       *)
-        url="$1"
-        shift
+        die "Unexpected argument: $1"
         ;;
     esac
   done
 
   require_cmd pactl
   require_cmd ffmpeg
-  chrome_bin="$(find_chrome)" || die "Chrome/Chromium binary not found"
+  require_cmd awk
 
   mkdir -p "$STATE_ROOT"
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
@@ -214,8 +295,6 @@ cmd_start() {
 
   sink_name="${APP_NAME//-/_}_$$_sink"
   monitor_source="${sink_name}.monitor"
-  profile_dir="/tmp/${APP_NAME}-profile-${USER:-user}"
-  write_state chrome.profile "$profile_dir"
 
   null_module="$(
     pactl load-module module-null-sink \
@@ -224,7 +303,11 @@ cmd_start() {
   )"
   write_state null.module "$null_module"
   write_state sink.name "$sink_name"
+  target_sink_id="$(sink_index_by_name "$sink_name")"
+  [[ -n "$target_sink_id" ]] || die "Could not resolve virtual sink index"
+  write_state sink.index "$target_sink_id"
   write_state monitor.source "$monitor_source"
+  write_state match.regex "$match_regex"
 
   loopback_module="$(
     pactl load-module module-loopback \
@@ -254,55 +337,53 @@ cmd_start() {
     die "ffmpeg exited before recording started"
   fi
 
-  rm -rf "$profile_dir"
-  mkdir -p "$profile_dir"
-  PULSE_SINK="$sink_name" "$chrome_bin" \
-    --user-data-dir="$profile_dir" \
-    --no-first-run \
-    --new-window \
-    "$url" >/dev/null 2>&1 &
-  chrome_pid="$!"
-  write_state chrome.pid "$chrome_pid"
-  write_state chrome.binary "$chrome_bin"
+  route_matching_inputs_once "$sink_name" "$target_sink_id" "$match_regex" || true
+  initial_matches="$(count_moved_inputs)"
+
+  router_loop "$sink_name" "$target_sink_id" "$match_regex" &
+  router_pid="$!"
+  write_state router.pid "$router_pid"
   write_state started.at "$(date --iso-8601=seconds)"
 
   trap - ERR INT TERM
 
   info "Recording started."
   info "Output: $output_file"
-  info "Chrome PID: $chrome_pid"
+  info "Match regex: $match_regex"
+  info "Moved browser streams: $initial_matches"
   info "ffmpeg PID: $ffmpeg_pid"
+  info "Router PID: $router_pid"
+  if [[ "$initial_matches" == "0" ]]; then
+    info "No browser stream was active yet. Start playback in your browser; it will be picked up automatically."
+  fi
 }
 
 cmd_stop() {
-  local ffmpeg_pid chrome_pid null_module loopback_module profile_dir output_file
+  local ffmpeg_pid router_pid null_module loopback_module output_file
 
   ffmpeg_pid="$(read_state ffmpeg.pid 2>/dev/null || true)"
-  chrome_pid="$(read_state chrome.pid 2>/dev/null || true)"
+  router_pid="$(read_state router.pid 2>/dev/null || true)"
   loopback_module="$(read_state loopback.module 2>/dev/null || true)"
   null_module="$(read_state null.module 2>/dev/null || true)"
-  profile_dir="$(read_state chrome.profile 2>/dev/null || true)"
   output_file="$(read_state output.file 2>/dev/null || true)"
+
+  if pid_is_running "$router_pid"; then
+    kill -TERM "$router_pid" >/dev/null 2>&1 || true
+    wait_for_pid_exit "$router_pid" 3 || kill -KILL "$router_pid" >/dev/null 2>&1 || true
+  fi
+
+  restore_inputs
 
   if pid_is_running "$ffmpeg_pid"; then
     kill -INT "$ffmpeg_pid" >/dev/null 2>&1 || true
     wait_for_pid_exit "$ffmpeg_pid" 10 || kill -TERM "$ffmpeg_pid" >/dev/null 2>&1 || true
   fi
 
-  if pid_is_running "$chrome_pid"; then
-    kill -TERM "$chrome_pid" >/dev/null 2>&1 || true
-    wait_for_pid_exit "$chrome_pid" 5 || kill -KILL "$chrome_pid" >/dev/null 2>&1 || true
-  fi
-  kill_chrome_profile "$profile_dir"
-
   if [[ -n "$loopback_module" ]]; then
     pactl unload-module "$loopback_module" >/dev/null 2>&1 || true
   fi
   if [[ -n "$null_module" ]]; then
     pactl unload-module "$null_module" >/dev/null 2>&1 || true
-  fi
-  if [[ -n "$profile_dir" && "$profile_dir" == /tmp/${APP_NAME}-profile-* ]]; then
-    rm -rf "$profile_dir"
   fi
 
   rm -rf "$STATE_ROOT"
@@ -316,32 +397,32 @@ cmd_stop() {
 }
 
 cmd_status() {
-  local ffmpeg_pid chrome_pid output_file started_at sink_name monitor_source bitrate
-  local profile_dir chrome_pids
+  local ffmpeg_pid router_pid output_file started_at sink_name monitor_source bitrate match_regex moved_count
 
   ffmpeg_pid="$(read_state ffmpeg.pid 2>/dev/null || true)"
-  chrome_pid="$(read_state chrome.pid 2>/dev/null || true)"
+  router_pid="$(read_state router.pid 2>/dev/null || true)"
   output_file="$(read_state output.file 2>/dev/null || true)"
   started_at="$(read_state started.at 2>/dev/null || true)"
   sink_name="$(read_state sink.name 2>/dev/null || true)"
   monitor_source="$(read_state monitor.source 2>/dev/null || true)"
   bitrate="$(read_state bitrate 2>/dev/null || true)"
-  profile_dir="$(read_state chrome.profile 2>/dev/null || true)"
-  chrome_pids="$(chrome_profile_pids "$profile_dir" | paste -sd ' ' - 2>/dev/null || true)"
+  match_regex="$(read_state match.regex 2>/dev/null || true)"
+  moved_count="$(count_moved_inputs)"
 
   if is_running; then
     info "Status: running"
     info "Started: ${started_at:-unknown}"
     info "Output: ${output_file:-unknown}"
     info "Bitrate: ${bitrate:-unknown}"
+    info "Match regex: ${match_regex:-unknown}"
+    info "Moved browser streams: ${moved_count:-0}"
     info "Sink: ${sink_name:-unknown}"
     info "Monitor: ${monitor_source:-unknown}"
-    info "Chrome launcher PID: ${chrome_pid:-unknown}"
-    info "Chrome profile PIDs: ${chrome_pids:-unknown}"
     info "ffmpeg PID: ${ffmpeg_pid:-unknown}"
+    info "Router PID: ${router_pid:-unknown}"
   else
     info "Status: not running"
-    if [[ -n "$ffmpeg_pid" || -n "$chrome_pid" ]]; then
+    if [[ -n "$ffmpeg_pid" || -n "$router_pid" ]]; then
       info "Stale state exists. Run '$0 stop' to clean it up."
     fi
   fi
