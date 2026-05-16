@@ -1,0 +1,5 @@
+*.swp
+.*.swp
+*.kate-swp
+.*.kate-swp
+chrome-audio-record-profile-*/
